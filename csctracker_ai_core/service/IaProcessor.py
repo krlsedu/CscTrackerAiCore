@@ -407,6 +407,16 @@ class IaProcessor:
 
                 usage_metadata = getattr(response, "usage_metadata", None)
                 input_tokens = getattr(usage_metadata, "prompt_token_count", 0) or 0
+                raw_cached_tokens = getattr(
+                    usage_metadata, "cached_content_token_count", 0
+                )
+                cached_tokens = (
+                    raw_cached_tokens
+                    if isinstance(raw_cached_tokens, int)
+                    and not isinstance(raw_cached_tokens, bool)
+                    and raw_cached_tokens > 0
+                    else 0
+                )
                 candidates_tokens = (
                     getattr(usage_metadata, "candidates_token_count", 0) or 0
                 )
@@ -432,11 +442,18 @@ class IaProcessor:
                         if modality_name == "IMAGE":
                             image_tokens += getattr(item, "token_count", 0) or 0
 
+                if cached_tokens > 0:
+                    logger.info(
+                        f"Cache hit Gemini ({model_name}-{tier}): "
+                        f"cached_tokens={cached_tokens}/{input_tokens} (event_id={event_id})"
+                    )
+
                 telemetry_logged = True
                 self.click_house.log_event_telemetry(
                     event_id,
                     {
                         "input": input_tokens,
+                        "cached": cached_tokens,
                         "image": image_tokens,
                         "output": output_tokens,
                         "reasoning": reasoning_tokens,

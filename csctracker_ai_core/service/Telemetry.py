@@ -238,9 +238,9 @@ SELECT e.task as task,
 
        round(sum(
                      (if(e.tokens_input + e.tokens_output <= 200000,
-                         (e.tokens_input / 1000000) * p.input_price_less_200 +
+                         ((greatest(toInt64(e.tokens_input) - toInt64(e.tokens_cached), 0) + (toInt64(e.tokens_cached) * 0.1)) / 1000000) * p.input_price_less_200 +
                          (e.tokens_output / 1000000) * p.output_price_less_200,
-                         (e.tokens_input / 1000000) * p.input_price_more_200 +
+                         ((greatest(toInt64(e.tokens_input) - toInt64(e.tokens_cached), 0) + (toInt64(e.tokens_cached) * 0.1)) / 1000000) * p.input_price_more_200 +
                          (e.tokens_output / 1000000) * p.output_price_more_200))
                          * r.rate * if (e.service_tier = 'flex', 0.5, 1)
              ), 4)                                AS custo_total_reais,
@@ -251,18 +251,21 @@ SELECT e.task as task,
        round(custo_total_reais / horas_ativas, 4) AS custo_medio_por_hora,
 
        sum(e.tokens_input)                        AS total_input_tokens,
+       sum(e.tokens_cached)                       AS total_cached_tokens,
        sum(e.tokens_output)                       AS total_output_tokens,
        avg(e.tokens_input)                        AS avg_input_tokens,
+       avg(e.tokens_cached)                       AS avg_cached_tokens,
        avg(e.tokens_output)                       AS avg_output_tokens,
+       round(if(sum(e.tokens_input) > 0, (sum(e.tokens_cached) * 100.0) / sum(e.tokens_input), 0), 2) AS cache_hit_percent,
 
        uniqExact(toDate(e.timestamp))             AS dias_ativos,
        uniqExact(toStartOfHour(e.timestamp))      AS horas_ativas,
 
        round(sum(
                      if(e.tokens_input + e.tokens_output <= 200000,
-                        (e.tokens_input / 1000000) * p.input_price_less_200 +
+                        ((greatest(toInt64(e.tokens_input) - toInt64(e.tokens_cached), 0) + (toInt64(e.tokens_cached) * 0.1)) / 1000000) * p.input_price_less_200 +
                         (e.tokens_output / 1000000) * p.output_price_less_200,
-                        (e.tokens_input / 1000000) * p.input_price_more_200 +
+                        ((greatest(toInt64(e.tokens_input) - toInt64(e.tokens_cached), 0) + (toInt64(e.tokens_cached) * 0.1)) / 1000000) * p.input_price_more_200 +
                         (e.tokens_output / 1000000) * p.output_price_more_200)
                         * if (e.service_tier = 'flex', 0.5, 1)
              ), 4)                                AS custo_total_usd,

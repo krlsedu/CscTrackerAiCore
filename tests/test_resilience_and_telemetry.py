@@ -373,7 +373,7 @@ class TestId81SlotReleaseAndClickHouseResilience(unittest.TestCase):
 
             # Apenas 1 cliente criado no boot para CREATE TABLE + 3 ALTER TABLE
             self.assertEqual(mock_get_client.call_count, 1)
-            self.assertEqual(fake_client.command.call_count, 4)
+            self.assertEqual(fake_client.command.call_count, 5)
             kwargs = mock_get_client.call_args.kwargs
             self.assertEqual(kwargs["connect_timeout"], 3.0)
             self.assertEqual(kwargs["send_receive_timeout"], 15.0)
@@ -852,6 +852,69 @@ class TestHardGuardrailsAntiLoopAndNullSafety(unittest.TestCase):
                 )
             self.assertEqual(proc.click_house.log_event_telemetry.call_count, 3)
             proc.close()
+
+    @patch("csctracker_ai_core.service.IaProcessor.genai.Client")
+    def test_cached_tokens_extraction_clickhouse_row_and_telemetry_cost_sql(
+        self, mock_client_cls
+    ):
+        resp_cached = MagicMock()
+        resp_cached.text = "OK"
+        resp_cached.usage_metadata = MagicMock()
+        resp_cached.usage_metadata.prompt_token_count = 4000
+        resp_cached.usage_metadata.cached_content_token_count = 2500
+        resp_cached.usage_metadata.candidates_token_count = 50
+        resp_cached.usage_metadata.thoughts_token_count = 0
+        resp_cached.usage_metadata.prompt_tokens_details = []
+        mock_client_cls.return_value.models.generate_content.return_value = resp_cached
+
+        with patch("csctracker_ai_core.service.IaProcessor.ClickHouseDb") as ch_cls:
+            ch_instance = MagicMock()
+            ch_cls.return_value = ch_instance
+            proc = IaProcessor(
+                google_models_limits="gemini-2.5-flash-lite=500",
+                google_paid_keys="paid_1",
+            )
+            proc.click_house = ch_instance
+            proc.analisar_com_gemini(
+                input_text="dyn",
+                prompt="static",
+                return_json=False,
+                model_variant="lite",
+            )
+            logged_tokens = proc.click_house.log_event_telemetry.call_args.args[1]
+            self.assertEqual(logged_tokens["input"], 4000)
+            self.assertEqual(logged_tokens["cached"], 2500)
+            proc.close()
+
+        # ClickHouseDb row + columns
+        ch_db = ClickHouseDb.__new__(ClickHouseDb)
+        row, _ = ch_db._build_telemetry_row(
+            "evt-cache",
+            {"input": 4000, "cached": 2500, "image": 1000, "output": 50, "reasoning": 0},
+            "payload",
+            "OK",
+            "gemini-2.5-flash-lite-paid",
+            "vigilante",
+            1.2,
+            "standard",
+        )
+        self.assertEqual(ClickHouseDb.AI_EVENTS_COLUMNS[-1], "tokens_cached")
+        self.assertEqual(len(row), len(ClickHouseDb.AI_EVENTS_COLUMNS))
+        self.assertEqual(row[-1], 2500)
+
+        # Telemetry SQL: desconto de 90% (0.1) em tokens_cached + ASOF LEFT JOIN preservado
+        fake_db = MagicMock()
+        fake_client = MagicMock()
+        fake_client.query.return_value.named_results.return_value = []
+        fake_db.get_ch_client.return_value = fake_client
+        telemetry = Telemetry(db=fake_db)
+        telemetry.get_telemetry_data("day", "24h")
+        executed_sql = fake_client.query.call_args.args[0]
+        self.assertIn("ASOF LEFT JOIN", executed_sql)
+        self.assertIn("tokens_cached", executed_sql)
+        self.assertIn("0.1", executed_sql)
+        self.assertIn("total_cached_tokens", executed_sql)
+        self.assertIn("cache_hit_percent", executed_sql)
 
 
 if __name__ == "__main__":

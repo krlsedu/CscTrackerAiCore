@@ -68,6 +68,7 @@ class ClickHouseDb:
         "task",
         "time_spent",
         "service_tier",
+        "tokens_cached",
     ]
 
     def __init__(self, host=None, port=None, username=None, password=None):
@@ -167,7 +168,8 @@ class ClickHouseDb:
                     model String CODEC(ZSTD(9)),
                     task String CODEC(ZSTD(9)),
                     time_spent Float,
-                    service_tier String DEFAULT 'standard' CODEC(ZSTD(9))
+                    service_tier String DEFAULT 'standard' CODEC(ZSTD(9)),
+                    tokens_cached UInt32 DEFAULT 0
                 ) ENGINE = MergeTree()
                 ORDER BY timestamp
                 """)
@@ -196,6 +198,13 @@ class ClickHouseDb:
                     """
                     alter table ai_events
                         add column if not exists service_tier String default 'standard' CODEC(ZSTD(9));
+                    """,
+                ),
+                (
+                    "tokens_cached",
+                    """
+                    alter table ai_events
+                        add column if not exists tokens_cached UInt32 DEFAULT 0;
                     """,
                 ),
             )
@@ -243,6 +252,7 @@ class ClickHouseDb:
             task_str,
             time_spent_val,
             service_tier_str,
+            max(0, int(safe_tokens.get("cached") or 0)),
         ]
         approx_bytes = len(payload_json.encode("utf-8", errors="ignore")) + len(
             result_str.encode("utf-8", errors="ignore")
