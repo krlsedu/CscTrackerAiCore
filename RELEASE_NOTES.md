@@ -1,10 +1,10 @@
-Release Notes - v26.49.001
+Release Notes - v26.53.001
 
-Abaixo estão as notas de atualização para a versão v26.49.001. Esta versão implementa a instrumentação e persistência de métricas de tokens em cache (`tokens_cached`) juntamente com o cálculo de desconto financeiro associado nas chamadas de modelos de linguagem. Com essas alterações, o sistema aprimora a acurácia da telemetria de consumo de IA e viabiliza uma auditoria precisa de custos operacionais no ClickHouse, assegurada por novos testes automatizados de resiliência e telemetria.
+Abaixo estão as notas de atualização para a versão v26.53.001. Esta versão foca na evolução da observabilidade e rastreabilidade operacional do pipeline de inteligência artificial através da introdução de telemetria detalhada de erros no ClickHouse. Com isso, os mecanismos de rotação de chaves e processamento de IA passam a registrar falhas de forma centralizada e resiliente, mitigando perda de visibilidade e facilitando diagnósticos rápidos em produção.
 
 ## 🚀 Features
-* **Telemetria / Core de IA:** Implementação da coleta, processamento e persistência da métrica de tokens em cache (`tokens_cached`) e cálculo de desconto de custo por requisição ao processar chamadas de LLM. A mudança estende o pipeline de telemetria e o esquema de armazenamento no ClickHouse para registrar o reaproveitamento de contexto em modelos generativos, mitigando distorções no faturamento estimado e viabilizando a auditoria detalhada de economia proporcionada por caching (`csctracker_ai_core/service/Telemetry.py`).
-  * *Commit: `568947c` | Autor: @krlsedu*
+* **Observabilidade e Telemetria de IA:** Implementação de telemetria especializada para captura e persistência de falhas (`ai_errors`) durante o ciclo de processamento de inteligência artificial. A alteração reestrutura a camada de banco de dados para ingestão contínua de métricas de erro no ClickHouse, integra o registro de falhas nas rotinas de rotação de credenciais (`ApiKeyRotator`) e no orquestrador principal de modelos (`IaProcessor`), além de expandir a suíte de testes com validações rigorosas de resiliência e telemetria (`csctracker_ai_core/service/ClickHouseDb.py`).
+  * *Commit: `4cbb208` | Autor: @krlsedu*
 
 ## 🐛 Fixes
 *(Nenhuma alteração desta categoria nesta versão)*
