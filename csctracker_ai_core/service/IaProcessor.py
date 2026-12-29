@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -22,7 +23,24 @@ except ImportError:  # pragma: no cover
     RequestInfo = None
 
 from .ApiKeyRotator import APIKeyRotator
-from .ClickHouseDb import ClickHouseDb
+from .ClickHouseDb import ClickHouseDb, _parse_bool_env
+
+_RE_GOOGLE_API_KEY = re.compile(r"AIza[0-9A-Za-z_-]{10,}")
+_RE_QUERY_KEY_PARAM = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
+_RE_HEADER_API_KEY = re.compile(r"(x-goog-api-key\s*[:=]\s*)[^\s'\",;]+", re.IGNORECASE)
+_RE_BEARER_TOKEN = re.compile(r"(Bearer\s+)[^\s'\",;]+", re.IGNORECASE)
+
+
+def _sanitize_error_message(message, api_key: str = None, max_len: int = 1000) -> str:
+    text = "" if message is None else str(message)
+    if api_key:
+        text = text.replace(api_key, "[REDACTED]")
+    text = _RE_GOOGLE_API_KEY.sub("[REDACTED_KEY]", text)
+    text = _RE_QUERY_KEY_PARAM.sub(r"\1[REDACTED]", text)
+    text = _RE_HEADER_API_KEY.sub(r"\1[REDACTED]", text)
+    text = _RE_BEARER_TOKEN.sub(r"\1[REDACTED]", text)
+    text = " ".join(text.split())
+    return text[:max_len]
 
 
 def _parse_float_env(env_name: str, default: float, minimum: float = 0.0) -> float:
@@ -170,6 +188,7 @@ class IaProcessor:
             self.DEFAULT_MAX_NO_SLOT_RETRIES,
             minimum=1,
         )
+        self._log_error_events = _parse_bool_env("CLICKHOUSE_LOG_ERROR_EVENTS", True)
 
         self._clients = {}
         self._clients_lock = threading.Lock()
@@ -312,6 +331,7 @@ class IaProcessor:
         # erros não-cota e ausência de slots (impede loops longos em falha persistente)
         max_tentativas = rotator.get_total_capacity() + 2
         tentativa_atual = 0
+        api_attempt = 0
         erros_transitorios_consecutivos = 0
         erros_nao_cota_total = 0
         sem_slot_consecutivos = 0
@@ -364,6 +384,16 @@ class IaProcessor:
                     f"excede o tier solicitado '{requested_tier}'."
                 )
                 break
+
+            api_attempt += 1
+            effective_tier = _resolve_effective_tier(model_name)
+            fallback_used = (
+                1
+                if rotator.is_fallback_model(
+                    model_name, effective_tier, service_tier=service_tier
+                )
+                else 0
+            )
 
             _before = datetime.datetime.now()
             telemetry_logged = False
@@ -448,23 +478,13 @@ class IaProcessor:
                         f"cached_tokens={cached_tokens}/{input_tokens} (event_id={event_id})"
                     )
 
-                telemetry_logged = True
-                self.click_house.log_event_telemetry(
-                    event_id,
-                    {
-                        "input": input_tokens,
-                        "cached": cached_tokens,
-                        "image": image_tokens,
-                        "output": output_tokens,
-                        "reasoning": reasoning_tokens,
-                    },
-                    prompt_final,
-                    response_text if response_text is not None else "",
-                    f"{model_name}-{tier}",
-                    task,
-                    _time_spent,
-                    service_tier.lower(),
-                )
+                tokens_payload = {
+                    "input": input_tokens,
+                    "cached": cached_tokens,
+                    "image": image_tokens,
+                    "output": output_tokens,
+                    "reasoning": reasoning_tokens,
+                }
 
                 try:
                     if return_json:
@@ -477,7 +497,26 @@ class IaProcessor:
                         parsed_result = (
                             response_text if response_text is not None else ""
                         )
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as json_err:
+                    telemetry_logged = True
+                    if self._log_error_events:
+                        try:
+                            self.click_house.log_error_telemetry(
+                                event_id=event_id,
+                                model_name=f"{model_name}-{tier}",
+                                task=task,
+                                service_tier=service_tier.lower(),
+                                error_type="json_error",
+                                attempt_count=api_attempt,
+                                fallback_used=fallback_used,
+                                time_spent=_time_spent,
+                                error_message=_sanitize_error_message(
+                                    f"[JSONDecodeError] {json_err}", api_key=key
+                                ),
+                                tokens=tokens_payload,
+                            )
+                        except Exception:
+                            pass
                     erros_transitorios_consecutivos = 0
                     erros_nao_cota_total += 1
                     logger.error(
@@ -485,16 +524,30 @@ class IaProcessor:
                     )
                     rotator.registrar_erro_modelo(
                         model_name,
-                        _resolve_effective_tier(model_name),
+                        effective_tier,
                         service_tier=service_tier,
                     )
                     if erros_nao_cota_total > self._max_non_quota_errors:
                         break
                     continue
 
+                telemetry_logged = True
+                self.click_house.log_event_telemetry(
+                    event_id,
+                    tokens_payload,
+                    prompt_final,
+                    response_text if response_text is not None else "",
+                    f"{model_name}-{tier}",
+                    task,
+                    _time_spent,
+                    service_tier.lower(),
+                    attempt_count=api_attempt,
+                    fallback_used=fallback_used,
+                )
+
                 rotator.registrar_sucesso_modelo(
                     model_name,
-                    _resolve_effective_tier(model_name),
+                    effective_tier,
                     service_tier=service_tier,
                 )
                 return parsed_result, input_tokens, event_id
@@ -504,27 +557,35 @@ class IaProcessor:
 
                 if not telemetry_logged:
                     telemetry_logged = True
-                    _time_spent_err = (
-                        datetime.datetime.now() - _before
-                    ).total_seconds()
-                    try:
-                        self.click_house.log_event_telemetry(
-                            event_id,
-                            {
-                                "input": 0,
-                                "image": 0,
-                                "output": 0,
-                                "reasoning": 0,
-                            },
-                            prompt_final,
-                            f"ERROR [{type(e).__name__}]: {str(e)[:1000]}",
-                            f"{model_name}-{tier}",
-                            task,
-                            _time_spent_err,
-                            service_tier.lower(),
+                    if self._log_error_events:
+                        _time_spent_err = (
+                            datetime.datetime.now() - _before
+                        ).total_seconds()
+                        error_type = rotator.classify_exception(e)
+                        sanitized_err = _sanitize_error_message(
+                            f"[{type(e).__name__}] {e}", api_key=key
                         )
-                    except Exception:
-                        pass
+                        try:
+                            self.click_house.log_error_telemetry(
+                                event_id=event_id,
+                                model_name=f"{model_name}-{tier}",
+                                task=task,
+                                service_tier=service_tier.lower(),
+                                error_type=error_type,
+                                attempt_count=api_attempt,
+                                fallback_used=fallback_used,
+                                time_spent=_time_spent_err,
+                                error_message=sanitized_err,
+                                tokens={
+                                    "input": 0,
+                                    "cached": 0,
+                                    "image": 0,
+                                    "output": 0,
+                                    "reasoning": 0,
+                                },
+                            )
+                        except Exception:
+                            pass
 
                 foi_erro_de_cota = rotator.processar_exception(key, model_name, e)
 
@@ -540,7 +601,7 @@ class IaProcessor:
                     logger.error(f"Erro na API Gemini: {e}")
                     rotator.registrar_erro_modelo(
                         model_name,
-                        _resolve_effective_tier(model_name),
+                        effective_tier,
                         service_tier=service_tier,
                     )
                     if (

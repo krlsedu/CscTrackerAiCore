@@ -371,9 +371,9 @@ class TestId81SlotReleaseAndClickHouseResilience(unittest.TestCase):
         ):
             db = ClickHouseDb(host="ch.local", port=8123, username="u", password="p")
 
-            # Apenas 1 cliente criado no boot para CREATE TABLE + 3 ALTER TABLE
+            # Apenas 1 cliente criado no boot para CREATE TABLE ai_events + 6 ALTER TABLE + CREATE TABLE ai_errors
             self.assertEqual(mock_get_client.call_count, 1)
-            self.assertEqual(fake_client.command.call_count, 5)
+            self.assertEqual(fake_client.command.call_count, 8)
             kwargs = mock_get_client.call_args.kwargs
             self.assertEqual(kwargs["connect_timeout"], 3.0)
             self.assertEqual(kwargs["send_receive_timeout"], 15.0)
@@ -790,10 +790,22 @@ class TestHardGuardrailsAntiLoopAndNullSafety(unittest.TestCase):
                 ),
                 f"Modelos inesperados chamados: {called_models}",
             )
-            # Todas as 5 tentativas com falha foram registradas no ClickHouse
-            self.assertEqual(proc.click_house.log_event_telemetry.call_count, 5)
-            for call in proc.click_house.log_event_telemetry.call_args_list:
-                self.assertTrue(str(call.args[3]).startswith("ERROR [RuntimeError]:"))
+            # Todas as 5 tentativas com falha foram registradas em ai_errors (e ZERO em ai_events)
+            proc.click_house.log_event_telemetry.assert_not_called()
+            self.assertEqual(proc.click_house.log_error_telemetry.call_count, 5)
+            logged_attempts = [
+                call.kwargs["attempt_count"]
+                for call in proc.click_house.log_error_telemetry.call_args_list
+            ]
+            logged_fallbacks = [
+                call.kwargs["fallback_used"]
+                for call in proc.click_house.log_error_telemetry.call_args_list
+            ]
+            self.assertEqual(logged_attempts, [1, 2, 3, 4, 5])
+            self.assertEqual(logged_fallbacks, [0, 0, 1, 1, 0])
+            for call in proc.click_house.log_error_telemetry.call_args_list:
+                self.assertEqual(call.kwargs["error_type"], "timeout")
+                self.assertIn("[RuntimeError]", call.kwargs["error_message"])
             proc.close()
 
     @patch("csctracker_ai_core.service.IaProcessor.time.sleep")
@@ -841,8 +853,9 @@ class TestHardGuardrailsAntiLoopAndNullSafety(unittest.TestCase):
             self.assertEqual(proc.click_house.log_event_telemetry.call_args.args[3], "")
 
             # 2) return_json=True com response.text=None: trata como JSONDecodeError (não TypeError),
-            # grava telemetria e encerra no teto sem loop infinito
+            # grava em ai_errors (não em ai_events) e encerra no teto sem loop infinito
             proc.click_house.log_event_telemetry.reset_mock()
+            proc.click_house.log_error_telemetry.reset_mock()
             with self.assertRaises(GeminiServiceException):
                 proc.analisar_com_gemini(
                     input_text="hi",
@@ -850,7 +863,11 @@ class TestHardGuardrailsAntiLoopAndNullSafety(unittest.TestCase):
                     return_json=True,
                     model_variant="lite",
                 )
-            self.assertEqual(proc.click_house.log_event_telemetry.call_count, 3)
+            proc.click_house.log_event_telemetry.assert_not_called()
+            self.assertEqual(proc.click_house.log_error_telemetry.call_count, 3)
+            for call in proc.click_house.log_error_telemetry.call_args_list:
+                self.assertEqual(call.kwargs["error_type"], "json_error")
+                self.assertEqual(call.kwargs["tokens"]["output"], 120)
             proc.close()
 
     @patch("csctracker_ai_core.service.IaProcessor.genai.Client")
@@ -898,11 +915,23 @@ class TestHardGuardrailsAntiLoopAndNullSafety(unittest.TestCase):
             1.2,
             "standard",
         )
-        self.assertEqual(ClickHouseDb.AI_EVENTS_COLUMNS[-1], "tokens_cached")
+        self.assertEqual(
+            ClickHouseDb.AI_EVENTS_COLUMNS[-3:],
+            ["tokens_cached", "attempt_count", "fallback_used"],
+        )
         self.assertEqual(len(row), len(ClickHouseDb.AI_EVENTS_COLUMNS))
-        self.assertEqual(row[-1], 2500)
+        self.assertEqual(
+            row[ClickHouseDb.AI_EVENTS_COLUMNS.index("tokens_cached")], 2500
+        )
+        self.assertEqual(
+            row[ClickHouseDb.AI_EVENTS_COLUMNS.index("attempt_count")], 1
+        )
+        self.assertEqual(
+            row[ClickHouseDb.AI_EVENTS_COLUMNS.index("fallback_used")], 0
+        )
 
         # Telemetry SQL: desconto de 90% (0.1) em tokens_cached + ASOF LEFT JOIN preservado
+        # e proteção contra linhas legadas ERROR [
         fake_db = MagicMock()
         fake_client = MagicMock()
         fake_client.query.return_value.named_results.return_value = []
@@ -915,6 +944,234 @@ class TestHardGuardrailsAntiLoopAndNullSafety(unittest.TestCase):
         self.assertIn("0.1", executed_sql)
         self.assertIn("total_cached_tokens", executed_sql)
         self.assertIn("cache_hit_percent", executed_sql)
+        self.assertIn("NOT startsWith(e.result, 'ERROR [')", executed_sql)
+
+
+class TestId83ErrorTelemetryRetriesAndFallback(unittest.TestCase):
+    @patch("csctracker_ai_core.service.IaProcessor.time.sleep")
+    @patch("csctracker_ai_core.service.IaProcessor.genai.Client")
+    def test_error_attempts_go_only_to_ai_errors_and_success_once_to_ai_events(
+        self, mock_client_cls, _mock_sleep
+    ):
+        call_idx = {"n": 0}
+
+        def fake_generate(model, contents, config):
+            call_idx["n"] += 1
+            if call_idx["n"] == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED PerMinute")
+            if call_idx["n"] in (2, 3):
+                raise RuntimeError("503 Service Unavailable")
+            return _make_fake_response('{"ok": true}', prompt_tokens=100, output_tokens=20)
+
+        mock_client_cls.return_value.models.generate_content.side_effect = fake_generate
+
+        with patch.dict(
+            os.environ, {"GOOGLE_RETRY_BACKOFF_BASE_SECONDS": "0"}, clear=False
+        ), patch("csctracker_ai_core.service.IaProcessor.ClickHouseDb") as ch_cls:
+            ch_instance = MagicMock()
+            ch_cls.return_value = ch_instance
+            proc = IaProcessor(
+                google_models_limits="gemini-4-hydrogen:flash=5",
+                google_free_keys="free_key_1",
+                google_paid_keys="paid_key_1",
+                google_tier_fallbacks="flash=gemini-2.5-flash",
+            )
+            proc.click_house = ch_instance
+
+            result, input_tokens, ev_id = proc.analisar_com_gemini(
+                input_text="teste",
+                prompt="prompt",
+                task="vigilante",
+                event_id="evt-83",
+                model_variant="flash",
+                return_json=True,
+            )
+
+            self.assertEqual(result, {"ok": True})
+            self.assertEqual(input_tokens, 100)
+            self.assertEqual(ev_id, "evt-83")
+
+            # Apenas 1 linha em ai_events (sucesso na 4ª tentativa via fallback)
+            proc.click_house.log_event_telemetry.assert_called_once()
+            ev_call = proc.click_house.log_event_telemetry.call_args
+            self.assertEqual(ev_call.args[0], "evt-83")
+            self.assertEqual(ev_call.args[4], "gemini-2.5-flash-free")
+            self.assertEqual(ev_call.kwargs["attempt_count"], 4)
+            self.assertEqual(ev_call.kwargs["fallback_used"], 1)
+
+            # 3 linhas em ai_errors (1 quota_429 + 2 api_error)
+            self.assertEqual(proc.click_house.log_error_telemetry.call_count, 3)
+            err_calls = proc.click_house.log_error_telemetry.call_args_list
+            self.assertEqual(
+                [c.kwargs["error_type"] for c in err_calls],
+                ["quota_429", "api_error", "api_error"],
+            )
+            self.assertEqual(
+                [c.kwargs["attempt_count"] for c in err_calls], [1, 2, 3]
+            )
+            self.assertEqual(
+                [c.kwargs["fallback_used"] for c in err_calls], [0, 0, 0]
+            )
+            proc.close()
+
+    @patch("csctracker_ai_core.service.IaProcessor.genai.Client")
+    def test_error_message_sanitizes_api_keys_and_classifies_invalid_key(
+        self, mock_client_cls
+    ):
+        secret_key = "AIzaSySecretKeyValue1234567890"
+        calls = {"n": 0}
+
+        def fake_generate(model, contents, config):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError(
+                    f"400 API_KEY_INVALID at https://generativelanguage.googleapis.com?key={secret_key} "
+                    f"Bearer secret-bearer-token x-goog-api-key: {secret_key}"
+                )
+            return _make_fake_response('{"ok": true}')
+
+        mock_client_cls.return_value.models.generate_content.side_effect = fake_generate
+
+        with patch("csctracker_ai_core.service.IaProcessor.ClickHouseDb") as ch_cls:
+            ch_instance = MagicMock()
+            ch_cls.return_value = ch_instance
+            proc = IaProcessor(
+                google_models_limits="gemini-4-hydrogen:flash=5",
+                google_free_keys=secret_key,
+                google_paid_keys="paid_good_key",
+            )
+            proc.click_house = ch_instance
+
+            result, _, _ = proc.analisar_com_gemini(
+                input_text="x", prompt="p", model_variant="flash"
+            )
+            self.assertEqual(result, {"ok": True})
+            proc.click_house.log_error_telemetry.assert_called_once()
+            err_kwargs = proc.click_house.log_error_telemetry.call_args.kwargs
+            self.assertEqual(err_kwargs["error_type"], "invalid_key")
+            self.assertNotIn(secret_key, err_kwargs["error_message"])
+            self.assertNotIn("secret-bearer-token", err_kwargs["error_message"])
+            self.assertIn("[REDACTED]", err_kwargs["error_message"])
+            proc.close()
+
+    @patch("csctracker_ai_core.service.IaProcessor.time.sleep")
+    @patch("csctracker_ai_core.service.IaProcessor.genai.Client")
+    def test_kill_switch_disables_error_telemetry(self, mock_client_cls, _mock_sleep):
+        calls = {"n": 0}
+
+        def fake_generate(model, contents, config):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("request timed out")
+            return _make_fake_response('{"ok": true}')
+
+        mock_client_cls.return_value.models.generate_content.side_effect = fake_generate
+
+        with patch.dict(
+            os.environ,
+            {
+                "CLICKHOUSE_LOG_ERROR_EVENTS": "false",
+                "GOOGLE_RETRY_BACKOFF_BASE_SECONDS": "0",
+            },
+            clear=False,
+        ), patch("csctracker_ai_core.service.IaProcessor.ClickHouseDb") as ch_cls:
+            ch_instance = MagicMock()
+            ch_cls.return_value = ch_instance
+            proc = IaProcessor(
+                google_models_limits="gemini-4-hydrogen:flash=5",
+                google_paid_keys="paid_key_1",
+            )
+            proc.click_house = ch_instance
+
+            proc.analisar_com_gemini(input_text="x", prompt="p", model_variant="flash")
+            proc.click_house.log_error_telemetry.assert_not_called()
+            proc.click_house.log_event_telemetry.assert_called_once()
+            self.assertEqual(
+                proc.click_house.log_event_telemetry.call_args.kwargs["attempt_count"],
+                2,
+            )
+            proc.close()
+
+    @patch("csctracker_ai_core.service.ClickHouseDb.clickhouse_connect.get_client")
+    def test_clickhouse_db_routes_mixed_async_batch_to_ai_events_and_ai_errors(
+        self, mock_get_client
+    ):
+        fake_client = MagicMock()
+        inserted = []
+
+        def capture_insert(table, rows, column_names=None):
+            inserted.append((table, list(rows), list(column_names)))
+
+        fake_client.insert.side_effect = capture_insert
+        mock_get_client.return_value = fake_client
+
+        with patch.dict(
+            os.environ,
+            {
+                "CLICKHOUSE_ASYNC_TELEMETRY": "true",
+                "CLICKHOUSE_BATCH_SIZE": "10",
+                "CLICKHOUSE_FLUSH_INTERVAL_SECONDS": "30",
+            },
+            clear=False,
+        ):
+            db = ClickHouseDb(host="ch.local")
+            try:
+                # Sanitização de None em _build_error_row
+                err_row, _ = db._build_error_row(
+                    event_id=None,
+                    model_name=None,
+                    task=None,
+                    service_tier=None,
+                    error_type=None,
+                    attempt_count=None,
+                    fallback_used=None,
+                    time_spent=None,
+                    error_message=None,
+                    tokens={"input": None, "cached": None, "image": None, "output": None, "reasoning": None},
+                )
+                self.assertEqual(len(err_row), len(ClickHouseDb.AI_ERRORS_COLUMNS))
+                self.assertEqual(err_row[1:10], ["", "", "", "standard", "api_error", 1, 0, 0.0, ""])
+                self.assertEqual(err_row[10:], [0, 0, 0, 0, 0])
+
+                db.log_error_telemetry(
+                    event_id="evt-mix",
+                    model_name="gemini-4-hydrogen-paid",
+                    task="vigilante",
+                    service_tier="standard",
+                    error_type="quota_429",
+                    attempt_count=1,
+                    fallback_used=0,
+                    time_spent=0.3,
+                    error_message="429 RESOURCE_EXHAUSTED",
+                    tokens={"input": 0, "cached": 0, "image": 0, "output": 0, "reasoning": 0},
+                )
+                db.log_event_telemetry(
+                    "evt-mix",
+                    {"input": 50, "cached": 10, "image": 0, "output": 20, "reasoning": 0},
+                    "payload",
+                    '{"ok":true}',
+                    "gemini-2.5-flash-paid",
+                    "vigilante",
+                    0.8,
+                    "standard",
+                    attempt_count=2,
+                    fallback_used=1,
+                )
+                self.assertTrue(db.flush(timeout=2.0))
+
+                tables_written = {t: (rows, cols) for t, rows, cols in inserted}
+                self.assertIn("ai_errors", tables_written)
+                self.assertIn("ai_events", tables_written)
+                err_rows, err_cols = tables_written["ai_errors"]
+                ev_rows, ev_cols = tables_written["ai_events"]
+                self.assertEqual(err_cols, ClickHouseDb.AI_ERRORS_COLUMNS)
+                self.assertEqual(ev_cols, ClickHouseDb.AI_EVENTS_COLUMNS)
+                self.assertEqual(len(err_rows), 1)
+                self.assertEqual(len(ev_rows), 1)
+                self.assertEqual(err_rows[0][5], "quota_429")
+                self.assertEqual(ev_rows[0][-2:], [2, 1])
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

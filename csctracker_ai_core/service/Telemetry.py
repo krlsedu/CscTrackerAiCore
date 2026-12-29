@@ -292,6 +292,7 @@ FROM (
                        AND toDate(e.timestamp) >= r.date
 
 WHERE e.model LIKE '%%-paid'
+  AND NOT startsWith(e.result, 'ERROR [')
 GROUP BY data
        , e.task
 ORDER BY data DESC,

@@ -95,6 +95,9 @@ class APIKeyRotator:
         self._regex_invalid_key = re.compile(
             r"(API_KEY_INVALID|key not valid)", re.IGNORECASE
         )
+        self._regex_timeout = re.compile(
+            r"(timeout|timed out|deadline[_ ]?exceeded|\b504\b)", re.IGNORECASE
+        )
 
         # 1. Carregar Configuração de Modelos e Fallbacks por Tier (ENV ou Default)
         self._load_model_config()
@@ -443,6 +446,26 @@ class APIKeyRotator:
             now = time.time() if current_time is None else current_time
             return self._is_tier_fallback_active_unlocked(
                 canonical, now, service_tier=service_tier
+            )
+
+    def is_fallback_model(
+        self, model_name: str, tier: str = None, service_tier: str = "standard"
+    ) -> bool:
+        """Retorna True se 'model_name' está atuando como modelo fallback para o tier."""
+        if not model_name:
+            return False
+        canonical = (
+            self.TIER_ALIASES.get((tier or "").strip().lower())
+            or self.get_model_tier(model_name)
+        )
+        with self._lock:
+            fb_model = self._tier_fallbacks.get(canonical)
+            if not fb_model or fb_model != model_name:
+                return False
+            if model_name in self._fallback_only_models:
+                return True
+            return self._is_tier_fallback_active_unlocked(
+                canonical, time.time(), service_tier=service_tier
             )
 
     def registrar_sucesso_modelo(
@@ -853,6 +876,22 @@ class APIKeyRotator:
                     self.logger.info(f"Slot liberado: {model} - Key: {key[:10]}...")
 
     # --- Tratamento de Erro Centralizado ---
+
+    def classify_exception(self, exception) -> str:
+        """Classifica a exceção da API Gemini para telemetria estruturada em ai_errors."""
+        if isinstance(exception, TimeoutError):
+            return "timeout"
+        error_str = str(exception)
+        if self._regex_429.search(error_str):
+            return "quota_429"
+        if self._regex_invalid_key.search(error_str):
+            return "invalid_key"
+        if (
+            self._regex_timeout.search(error_str)
+            or "timeout" in type(exception).__name__.lower()
+        ):
+            return "timeout"
+        return "api_error"
 
     def processar_exception(self, key, model, exception):
         error_str = str(exception)
